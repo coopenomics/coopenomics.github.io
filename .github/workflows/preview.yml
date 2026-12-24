@@ -1,6 +1,9 @@
 name: Docs preview (GitHub Pages)
 
 on:
+  schedule:
+    # Еженедельная пересборка предпросмотра и справочников из dev (понедельник 04:00 UTC)
+    - cron: '0 4 * * 1'
   workflow_dispatch:
     inputs:
       mono_ref:
@@ -38,7 +41,7 @@ jobs:
 
       - name: Clone mono
         env:
-          MONO_REF: ${{ inputs.mono_ref }}
+          MONO_REF: ${{ inputs.mono_ref || 'dev' }}
         run: |
           git clone https://git.coopenomics.world/C9S/mono.git mono-repo
           cd mono-repo
@@ -118,6 +121,16 @@ jobs:
           else
             echo "⚠ schema.gql не собралась — typedoc без описаний из схемы"
             pnpm --filter @coopenomics/sdk exec typedoc
+          fi
+
+      - name: Check documentation references
+        run: |
+          cd mono-repo
+          if [ -f components/docs/check_docs_refs.py ]; then
+            set -o pipefail
+            python3 components/docs/check_docs_refs.py | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "⚠ check_docs_refs.py ещё не в ветке mono — проверка ссылок пропущена"
           fi
 
       - name: Generate node API documentation
