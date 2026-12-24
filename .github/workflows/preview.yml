@@ -1,0 +1,184 @@
+name: Docs preview (GitHub Pages)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mono_ref:
+        description: "Ветка mono с документацией"
+        required: true
+        default: "dev"
+        type: string
+      coopenomics_ref:
+        description: "Ветка coopenomics (каркас сайта)"
+        required: false
+        default: "master"
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: docs-preview-pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout coopenomics (каркас сайта)
+        uses: actions/checkout@v4
+        with:
+          repository: coopenomics/coopenomics
+          ref: ${{ inputs.coopenomics_ref }}
+
+      - name: Clone mono
+        env:
+          MONO_REF: ${{ inputs.mono_ref }}
+        run: |
+          git clone https://git.coopenomics.world/C9S/mono.git mono-repo
+          cd mono-repo
+          git checkout "$MONO_REF"
+          echo "MONO_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install Doxygen 1.9.3
+        run: |
+          curl -L "https://sourceforge.net/projects/doxygen/files/rel-1.9.3/doxygen-1.9.3.linux.bin.tar.gz/download" -o doxygen.tar.gz
+          tar xzf doxygen.tar.gz
+          sudo cp doxygen-1.9.3/bin/doxygen /usr/local/bin/
+
+      - name: Install pnpm and redocly
+        run: npm install -g pnpm @redocly/cli
+
+      - name: Install Python requirements
+        run: |
+          python -m venv venv
+          source venv/bin/activate
+          pip install mkdocs-material mkdocs-macros-plugin mkdocs-section-index \
+                      mkdocs-monorepo-plugin pymdown-extensions
+
+      - name: Generate contracts documentation (doxygen)
+        run: cd mono-repo/components/contracts && doxygen
+
+      - name: Install mono workspace packages
+        run: |
+          cd mono-repo
+          pnpm install --filter cooptypes... \
+                       --filter @coopenomics/controller... \
+                       --filter @coopenomics/sdk...
+
+      - name: Generate cooptypes docs
+        run: |
+          cd mono-repo
+          pnpm --filter cooptypes run build
+          pnpm --filter cooptypes run docs
+
+      - name: Generate GraphQL schema
+        continue-on-error: true
+        run: |
+          cd mono-repo
+          pnpm install --filter "@coopenomics/controller^..." --filter @coopenomics/controller
+          pnpm --filter "@coopenomics/controller^..." run build
+          TS_NODE_SWC=true pnpm --filter @coopenomics/controller run generate-schema \
+            || ( cd components/controller \
+                 && node -r ./scripts/register-schema-gen-env.cjs \
+                         -r @swc-node/register \
+                         -r tsconfig-paths/register \
+                         scripts/generate-schema.ts )
+
+      - name: Generate SDK documentation
+        run: |
+          cd mono-repo
+          pnpm --filter @coopenomics/sdk run build
+          if [ -f components/controller/schema.gql ]; then
+            pnpm --filter @coopenomics/sdk run docs
+          else
+            echo "⚠ schema.gql не собралась — typedoc без описаний из схемы"
+            pnpm --filter @coopenomics/sdk exec typedoc
+          fi
+
+      - name: Generate node API documentation
+        run: |
+          for api in chain db_size net trace_api producer; do
+            out="${api%_api}"
+            mkdir -p "docs/api/$out"
+            redocly build-docs "coopos/$api.swagger.yaml" --output "docs/api/$out/index.html" || true
+          done
+
+      - name: Self-host Redoc bundle
+        run: |
+          set -e
+          VER=$(grep -hoE 'cdn\.redocly\.com/redoc/[^/]+' docs/api/*/index.html 2>/dev/null | head -1 | sed 's|.*/||')
+          if [ -n "$VER" ]; then
+            ok=0
+            for v in "$VER" "${VER#v}"; do
+              for src in "https://cdn.jsdelivr.net/npm/redoc@${v}/bundles/redoc.standalone.js" \
+                         "https://unpkg.com/redoc@${v}/bundles/redoc.standalone.js"; do
+                if curl -fsSL --retry 3 --retry-delay 5 "$src" -o docs/api/redoc.standalone.js; then
+                  ok=1
+                  break 2
+                fi
+              done
+            done
+            if [ "$ok" = 1 ]; then
+              for f in docs/api/*/index.html; do
+                sed -i 's|https://cdn\.redocly\.com/redoc/[^/]*/bundles/redoc\.standalone\.js|../redoc.standalone.js|g' "$f"
+              done
+            else
+              rm -f docs/api/redoc.standalone.js
+              echo "⚠ redoc ${VER} не скачался — справочник API ссылается на cdn.redocly.com"
+            fi
+          fi
+
+      - name: Copy contracts and cooptypes docs
+        run: |
+          mkdir -p docs/contracts docs/cooptypes
+          cp -r mono-repo/components/contracts/docs/html/. docs/contracts/
+          if [ -d mono-repo/components/cooptypes/docs ]; then
+            cp -r mono-repo/components/cooptypes/docs/. docs/cooptypes/
+          else
+            echo "⚠ доки cooptypes не собрались — справочник поедет пустым"
+          fi
+
+      - name: Build standards-site
+        continue-on-error: true
+        run: |
+          if [ -d mono-repo/components/contracts/standards-site ]; then
+            cd mono-repo/components/contracts/standards-site
+            pnpm install
+            pnpm exec vite build
+            mkdir -p "$GITHUB_WORKSPACE/docs/standards"
+            cp -r dist/. "$GITHUB_WORKSPACE/docs/standards/"
+          else
+            echo "⚠ standards-site отсутствует в ветке — пропускаем"
+          fi
+
+      - name: Build site
+        run: |
+          source venv/bin/activate
+          MONO_DIR="$GITHUB_WORKSPACE/mono-repo" OUT_DIR="$GITHUB_WORKSPACE/site" \
+            DISABLE_MKDOCS_2_WARNING=true ./newsite/build.sh
+          printf 'User-agent: *\nDisallow: /\n' > site/robots.txt
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
